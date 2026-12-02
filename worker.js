@@ -59,33 +59,51 @@ const CACHE = 'public, max-age=86400';
 // rikki, ei että hankkeita olisi vähän.
 const MIN_PROJECTS = 100;
 
-// ── 406-KIERTO (lisätty 2026-12-02) ─────────────────────────────────
-// Marras- ja joulukuun OGAS3-kaappauksissa YVA puuttui: O–Ö-sivu palautti
-// HTTP 406, A–N toimi samoilla otsakkeilla. 406 = palvelin ei hyväksy
-// pyynnön Accept-neuvottelua (tai WAF torjuu pyynnön sen perusteella).
-// Kierto: 406:n jälkeen yritetään selainmaisilla otsakkeilla. Kumpi
-// otsakesarja onnistui, kirjataan vastaukseen (headers_variant), jotta
-// muutos näkyy eikä jää hiljaiseksi.
-const HEADER_VARIANTS = [
-  { name: 'perus', h: { 'User-Agent': UA, Accept: 'text/html' } },
-  { name: 'selain', h: {
-      'User-Agent': UA,
-      Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-      'Accept-Language': 'fi-FI,fi;q=0.9,en;q=0.5',
-    } },
-  { name: 'avoin', h: { 'User-Agent': UA, Accept: '*/*' } },
-];
+// ── KUORMANHALLINTA (lisätty 2026-12-02) ────────────────────────────
+// ymparisto.fi näkee kaikki istunnot yhtenä lähteenä: tämän Workerin.
+// 2.12.2026 neljä istuntoa haki samaan aikaan, ja O–Ö-hakemisto palautti
+// HTTP 406 joka kerta (nginx, kaikilla otsakkeilla). Otsakkeiden vaihto ei
+// auttanut, joten se poistettiin: jokainen ylimääräinen yritys on lisää kuormaa.
+//
+// 1. VÄLIMUISTI: onnistunut HTML tallennetaan Cache API:in 24 h:ksi. Saman
+//    sivun toinen hakija (toinen istunto, uusintayritys) ei kuormita lähdettä.
+//    Virheitä ei tallenneta. ?fresh=1 ohittaa välimuistin lukemisen.
+// 2. HARVENNUS: saman pyynnön sisällä lähdehaut vähintään 1 s välein
+//    (index=all, filter). Istuntojen välistä tahtia Worker ei näe ilman
+//    Durable Objectia; sen hoitaa välimuisti.
+// 3. 406 VÄLITETÄÄN 406:NA (aiemmin 502). Kutsuja erottaa näin eston
+//    palvelinvirheestä eikä yritä uudelleen turhaan.
+const HEADERS = { 'User-Agent': UA, Accept: 'text/html' };
+const HTML_TTL_S = 86400;
+const MIN_GAP_MS = 1000;
+let lastUpstream = 0;
 
-async function fetchHtml(path) {
+class UpstreamError extends Error {
+  constructor(msg, status) { super(msg); this.status = status; }
+}
+
+async function pace() {
+  const wait = lastUpstream + MIN_GAP_MS - Date.now();
+  if (wait > 0) await new Promise(r => setTimeout(r, wait));
+  lastUpstream = Date.now();
+}
+
+async function fetchHtml(path, { fresh = false, ctx = null } = {}) {
   const url = `${BASE}${path}`;
-  const tried = [];
-  for (const v of HEADER_VARIANTS) {
-    const r = await fetch(url, { headers: v.h });
-    if (r.ok) return { html: await r.text(), url, headers_variant: v.name, tried };
-    tried.push(`${v.name}:${r.status}`);
-    if (r.status !== 406) break;       // vain 406 oikeuttaa toisen otsakesarjan
+  const key = new Request(`https://yva-cache.invalid${path}`);
+  const cache = caches.default;
+  if (!fresh) {
+    const hit = await cache.match(key);
+    if (hit) return { html: await hit.text(), url, cached: true };
   }
-  throw new Error(`ymparisto.fi ${path}: HTTP ${tried.join(', ')}`);
+  await pace();
+  const r = await fetch(url, { headers: HEADERS });
+  if (!r.ok) throw new UpstreamError(`ymparisto.fi ${path}: HTTP ${r.status}`, r.status);
+  const html = await r.text();
+  const put = cache.put(key, new Response(html, {
+    headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': `max-age=${HTML_TTL_S}` } }));
+  if (ctx) ctx.waitUntil(put); else await put;
+  return { html, url, cached: false };
 }
 
 // ?diag=A-N|O-Ö: hakemistosivun HTTP-tila ja vastausotsakkeet jokaisella
@@ -93,23 +111,14 @@ async function fetchHtml(path) {
 async function diag(section) {
   const path = INDEX[section];
   if (!path) throw new Error(`?diag: tuntematon osio ${section}`);
-  const out = [];
-  for (const v of HEADER_VARIANTS) {
-    const r = await fetch(`${BASE}${path}`, { headers: v.h, redirect: 'manual' });
-    const body = await r.text();
-    out.push({
-      variant: v.name, status: r.status,
-      headers: Object.fromEntries([...r.headers].filter(([k]) =>
-        /^(content-type|location|server|vary|cf-|x-|retry-after|content-length)/i.test(k))),
-      body_head: body.slice(0, 500),
-      n_links: parseIndex(body).length,
-      // Lyhytosoite- ja YVA-hakemistolinkit sivulta: jos O–Ö-sivu on
-      // siirretty, uusi osoite löytyy todennäköisesti A–N-sivun linkeistä.
-      index_links: [...new Set([...body.matchAll(/href="([^"]*(?:lyhytosoit|yva-hankkeet)[^"]*)"/gi)].map(m => m[1]))].slice(0, 20),
-    });
-    if (r.ok) break;                   // yksi onnistunut haku riittää, ei turhia pyyntöjä
-  }
-  return { section, url: BASE + path, results: out };
+  await pace();
+  const r = await fetch(`${BASE}${path}`, { headers: HEADERS, redirect: 'manual' });
+  const body = await r.text();
+  return { section, url: BASE + path, status: r.status,
+    headers: Object.fromEntries([...r.headers].filter(([k]) =>
+      /^(content-type|location|server|vary|cf-|x-|retry-after|content-length)/i.test(k))),
+    body_head: body.slice(0, 500), n_links: parseIndex(body).length,
+    index_links: [...new Set([...body.matchAll(/href="([^"]*(?:lyhytosoit|yva-hankkeet)[^"]*)"/gi)].map(m => m[1]))].slice(0, 20) };
 }
 
 // Hankelinkit ovat muodossa
@@ -292,7 +301,7 @@ function parseDocuments(html, base) {
 }
 
 export default {
-  async fetch(req) {
+  async fetch(req, env, ctx) {
     if (req.method === 'OPTIONS') return new Response(null, { headers: CORS });
     const u = new URL(req.url);
     const p = u.searchParams;
@@ -309,6 +318,7 @@ export default {
     }, { headers: { ...CORS, 'Cache-Control': CACHE } });
 
     try {
+      const fresh = p.get('fresh') === '1';
       const dg = p.get('diag');
       if (dg) return Response.json(await diag(dg), { headers: { ...CORS, 'Cache-Control': 'no-store' } });
 
@@ -320,10 +330,10 @@ export default {
         const trace = [];
         for (const k of keys) {
           if (!INDEX[k]) throw new Error(`tuntematon osio ${k}, sallitut ${Object.keys(INDEX)} tai 'all'`);
-          const r0 = await fetchHtml(INDEX[k]);
+          const r0 = await fetchHtml(INDEX[k], { fresh, ctx });
           const { html, url } = r0;
           const rows = parseIndex(html);
-          trace.push({ section: k, url, n: rows.length, headers_variant: r0.headers_variant, tried: r0.tried });
+          trace.push({ section: k, url, n: rows.length, cached: r0.cached });
           all.push(...rows.map(r => ({ ...r, section: k })));
         }
         // TURVAKYNNYS — ks. perustelu yllä.
@@ -344,7 +354,7 @@ export default {
         const needle = filter.toLowerCase();
         const all = [];
         for (const [k, path] of Object.entries(INDEX)) {
-          const { html } = await fetchHtml(path);
+          const { html } = await fetchHtml(path, { fresh, ctx });
           all.push(...parseIndex(html).map(r => ({ ...r, section: k })));
         }
         if (all.length < MIN_PROJECTS)
@@ -367,7 +377,7 @@ export default {
           : (proj.startsWith('/') ? proj : `/fi/osallistu-ja-vaikuta/ymparistovaikutusten-arviointi/${proj}`);
         if (!path.includes('/ymparistovaikutusten-arviointi/'))
           throw new Error('?project: polku ei ole YVA-hankesivu');
-        const { html, url } = await fetchHtml(path);
+        const { html, url, cached } = await fetchHtml(path, { fresh, ctx });
         const title = (html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i) || [])[1];
         // ?raw=1: näkyvä teksti riveinä jäsentimen tarkistamiseen. Ei
         // HTML:ää eikä avointa välitystä — vain YVA-hankesivujen teksti.
@@ -376,7 +386,7 @@ export default {
         const docs = parseDocuments(html, BASE);
         const meta = parseProject(html);
         return ok({
-          route: 'project', url,
+          route: 'project', url, cached,
           title: title ? title.replace(/<[^>]+>/g, '').trim() : null,
           ...meta,
           _aikataulu_note: 'Luettu sivun tekstistä rivi kerrallaan. vaihe = avainsanatunnistus; '
@@ -399,7 +409,8 @@ export default {
           filter:  "?filter=datakeskus",
           project: "?project=<slug|polku|url>   — tila, aihealue, aikataulu, asiakirjat",
           raw:     "?project=<slug>&raw=1   — sivun näkyvä teksti riveinä (jäsentimen tarkistus)",
-          diag:    "?diag=A-N | O-Ö   — hakemistosivun HTTP-tila ja otsakkeet otsakesarjoittain",
+          diag:    "?diag=A-N | O-Ö   — hakemistosivun HTTP-tila ja otsakkeet (yksi pyyntö, ei välimuistia)",
+          fresh:   "&fresh=1   — ohita välimuistin luku (HTML-välimuisti 24 h)",
         },
         traps: [
           'HTML-jäsennin, ei rajapinta. Drupal 11 /jsonapi kokeiltiin '
@@ -417,7 +428,9 @@ export default {
       }, { status: 200, headers: CORS });
 
     } catch (e) {
-      return Response.json({ error: e.message }, { status: 502, headers: CORS });
+      const status = e.status === 406 ? 406 : 502;
+      return Response.json({ error: e.message, upstream_status: e.status ?? null },
+                           { status, headers: CORS });
     }
   },
 };
