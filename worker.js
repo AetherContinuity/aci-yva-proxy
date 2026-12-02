@@ -59,11 +59,53 @@ const CACHE = 'public, max-age=86400';
 // rikki, ei että hankkeita olisi vähän.
 const MIN_PROJECTS = 100;
 
+// ── 406-KIERTO (lisätty 2026-12-02) ─────────────────────────────────
+// Marras- ja joulukuun OGAS3-kaappauksissa YVA puuttui: O–Ö-sivu palautti
+// HTTP 406, A–N toimi samoilla otsakkeilla. 406 = palvelin ei hyväksy
+// pyynnön Accept-neuvottelua (tai WAF torjuu pyynnön sen perusteella).
+// Kierto: 406:n jälkeen yritetään selainmaisilla otsakkeilla. Kumpi
+// otsakesarja onnistui, kirjataan vastaukseen (headers_variant), jotta
+// muutos näkyy eikä jää hiljaiseksi.
+const HEADER_VARIANTS = [
+  { name: 'perus', h: { 'User-Agent': UA, Accept: 'text/html' } },
+  { name: 'selain', h: {
+      'User-Agent': UA,
+      Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+      'Accept-Language': 'fi-FI,fi;q=0.9,en;q=0.5',
+    } },
+  { name: 'avoin', h: { 'User-Agent': UA, Accept: '*/*' } },
+];
+
 async function fetchHtml(path) {
   const url = `${BASE}${path}`;
-  const r = await fetch(url, { headers: { 'User-Agent': UA, Accept: 'text/html' } });
-  if (!r.ok) throw new Error(`ymparisto.fi ${path}: HTTP ${r.status}`);
-  return { html: await r.text(), url };
+  const tried = [];
+  for (const v of HEADER_VARIANTS) {
+    const r = await fetch(url, { headers: v.h });
+    if (r.ok) return { html: await r.text(), url, headers_variant: v.name, tried };
+    tried.push(`${v.name}:${r.status}`);
+    if (r.status !== 406) break;       // vain 406 oikeuttaa toisen otsakesarjan
+  }
+  throw new Error(`ymparisto.fi ${path}: HTTP ${tried.join(', ')}`);
+}
+
+// ?diag=A-N|O-Ö: hakemistosivun HTTP-tila ja vastausotsakkeet jokaisella
+// otsakesarjalla sekä rungon alku. Vain INDEX-sivuille — ei avoin välitys.
+async function diag(section) {
+  const path = INDEX[section];
+  if (!path) throw new Error(`?diag: tuntematon osio ${section}`);
+  const out = [];
+  for (const v of HEADER_VARIANTS) {
+    const r = await fetch(`${BASE}${path}`, { headers: v.h, redirect: 'manual' });
+    const body = await r.text();
+    out.push({
+      variant: v.name, status: r.status,
+      headers: Object.fromEntries([...r.headers].filter(([k]) =>
+        /^(content-type|location|server|vary|cf-|x-|retry-after|content-length)/i.test(k))),
+      body_head: body.slice(0, 500),
+      n_links: parseIndex(body).length,
+    });
+  }
+  return { section, url: BASE + path, results: out };
 }
 
 // Hankelinkit ovat muodossa
@@ -263,6 +305,9 @@ export default {
     }, { headers: { ...CORS, 'Cache-Control': CACHE } });
 
     try {
+      const dg = p.get('diag');
+      if (dg) return Response.json(await diag(dg), { headers: { ...CORS, 'Cache-Control': 'no-store' } });
+
       // ── Hakemisto ──────────────────────────────────────────────
       const idx = p.get('index');
       if (idx) {
@@ -271,9 +316,10 @@ export default {
         const trace = [];
         for (const k of keys) {
           if (!INDEX[k]) throw new Error(`tuntematon osio ${k}, sallitut ${Object.keys(INDEX)} tai 'all'`);
-          const { html, url } = await fetchHtml(INDEX[k]);
+          const r0 = await fetchHtml(INDEX[k]);
+          const { html, url } = r0;
           const rows = parseIndex(html);
-          trace.push({ section: k, url, n: rows.length });
+          trace.push({ section: k, url, n: rows.length, headers_variant: r0.headers_variant, tried: r0.tried });
           all.push(...rows.map(r => ({ ...r, section: k })));
         }
         // TURVAKYNNYS — ks. perustelu yllä.
@@ -349,6 +395,7 @@ export default {
           filter:  "?filter=datakeskus",
           project: "?project=<slug|polku|url>   — tila, aihealue, aikataulu, asiakirjat",
           raw:     "?project=<slug>&raw=1   — sivun näkyvä teksti riveinä (jäsentimen tarkistus)",
+          diag:    "?diag=A-N | O-Ö   — hakemistosivun HTTP-tila ja otsakkeet otsakesarjoittain",
         },
         traps: [
           'HTML-jäsennin, ei rajapinta. Drupal 11 /jsonapi kokeiltiin '
