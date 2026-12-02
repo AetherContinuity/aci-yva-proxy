@@ -103,7 +103,11 @@ async function diag(section) {
         /^(content-type|location|server|vary|cf-|x-|retry-after|content-length)/i.test(k))),
       body_head: body.slice(0, 500),
       n_links: parseIndex(body).length,
+      // Lyhytosoite- ja YVA-hakemistolinkit sivulta: jos O–Ö-sivu on
+      // siirretty, uusi osoite löytyy todennäköisesti A–N-sivun linkeistä.
+      index_links: [...new Set([...body.matchAll(/href="([^"]*(?:lyhytosoit|yva-hankkeet)[^"]*)"/gi)].map(m => m[1]))].slice(0, 20),
     });
+    if (r.ok) break;                   // yksi onnistunut haku riittää, ei turhia pyyntöjä
   }
   return { section, url: BASE + path, results: out };
 }
